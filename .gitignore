@@ -1,0 +1,10 @@
+*.png
+*.jpg
+*.jpeg
+*.tiff
+*.tif
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+outputs/
