@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Glow Experiment</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body {
+  background:#000;
+  display:flex; flex-direction:column;
+  align-items:center; justify-content:center;
+  min-height:100vh; user-select:none;
+}
+canvas {
+  display:block;
+  max-height:90vh; max-width:90vw;
+  width:auto; height:auto;
+  aspect-ratio:3/4;
+}
+#ui {
+  position:fixed; bottom:20px; left:50%; transform:translateX(-50%);
+  display:flex; align-items:center; gap:10px;
+  font:11px/1 'SF Mono',ui-monospace,monospace;
+  white-space:nowrap;
+}
+#lbl { color:#444; }
+button {
+  background:rgba(255,255,255,.07);
+  border:1px solid rgba(255,255,255,.12);
+  color:#777; padding:5px 13px;
+  font:11px 'SF Mono',ui-monospace,monospace;
+  cursor:pointer; border-radius:3px;
+  transition:background .15s, color .15s;
+}
+button:hover { background:rgba(255,255,255,.14); color:#ccc; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <span id="lbl">0 spp</span>
+  <button id="btn-reseed">Reseed</button>
+  <button id="btn-export">Export PNG</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+'use strict';
+
+// ─── Canvas resolution (3:4 portrait) ────────────────────────────────────────
+const W = 3000, H = 4000;
+
+// ─── Seeded RNG — mulberry32 ──────────────────────────────────────────────────
+function makeRng(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function randNorm2(rng) {
+  const u1 = Math.max(rng(), 1e-7), u2 = rng();
+  const r = Math.sqrt(-2 * Math.log(u1));
+  return [r * Math.cos(2 * Math.PI * u2), r * Math.sin(2 * Math.PI * u2)];
+}
+function randUnit3(rng) {
+  const [a, b] = randNorm2(rng), [c] = randNorm2(rng);
+  const l = Math.sqrt(a*a + b*b + c*c);
+  return new THREE.Vector3(a/l, b/l, c/l);
+}
+
+// ─── Cell data ────────────────────────────────────────────────────────────────
+const N_CELLS = 12; // 3 × 4
+
+function genCells(seed) {
+  const rng = makeRng(seed);
+  const axes = [], brights = [];
+  for (let i = 0; i < N_CELLS; i++) {
+    axes.push(randUnit3(rng));
+    brights.push(0.20 + rng() * 0.80);
+  }
+  return { axes, brights, seed };
+}
+
+let cells = genCells(314159);
+
+// ─── Camera (fixed — matches Python version) ──────────────────────────────────
+const camPos = new THREE.Vector3(0.0, 0.2, 4.5);
+const camFwd = new THREE.Vector3(0.0, 0.0, -0.5).sub(camPos).normalize();
+const camRgt = new THREE.Vector3().crossVectors(camFwd, new THREE.Vector3(0,1,0)).normalize();
+const camUp  = new THREE.Vector3().crossVectors(camRgt, camFwd);
+
+// ─── Renderer (WebGL2 required for dynamic array indexing in GLSL) ────────────
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: false,
+  preserveDrawingBuffer: true   // required for canvas.toDataURL()
+});
+renderer.setSize(W, H, false); // false = don't override canvas CSS size
+renderer.setPixelRatio(1);
+
+if (!renderer.capabilities.isWebGL2) {
+  alert('WebGL2 required. Please use a modern browser.');
+}
+
+// ─── Full-screen quad setup ───────────────────────────────────────────────────
+const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const scene  = new THREE.Scene();
+const quad   = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+scene.add(quad);
+
+// ─── Ping-pong render targets (float32 for accurate accumulation) ─────────────
+const rtOpts = {
+  minFilter: THREE.NearestFilter,
+  magFilter: THREE.NearestFilter,
+  format: THREE.RGBAFormat,
+  type: THREE.FloatType,
+  depthBuffer: false
+};
+let rtA = new THREE.WebGLRenderTarget(W, H, rtOpts);
+let rtB = new THREE.WebGLRenderTarget(W, H, rtOpts);
+
+// ─── Vertex shader (GLSL 300 es) ─────────────────────────────────────────────
+const vertSrc = /* glsl */`
+out vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}`;
+
+// ─── Path-trace fragment shader ───────────────────────────────────────────────
+// Requires WebGL2 / GLSL ES 3.0 for:
+//   - uint / bitwise ops (PCG hash)
+//   - dynamic uniform array indexing (cellAxis[idx])
+//   - struct types
+
+const traceSrc = /* glsl */`
+precision highp float;
+precision highp int;
+
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uAccum;
+uniform float uFrame;        // cast to int/uint in shader
+uniform vec2  uRes;          // W, H
+uniform vec3  uCamPos;
+uniform vec3  uCamFwd;
+uniform vec3  uCamRgt;
+uniform vec3  uCamUp;
+uniform vec3  cellAxis[12];
+uniform float cellBright[12];
+uniform vec3  uEmitColor;    // base emission colour × multiplier
+
+// ── PCG hash / RNG ────────────────────────────────────────────────────────────
+uint pcg(uint v) {
+  uint s = v * 747796405u + 2891336453u;
+  uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  return (w >> 22u) ^ w;
+}
+float rnd(inout uint s) {
+  s = pcg(s);
+  return float(s) * 2.3283064365386963e-10; // / 2^32
+}
+vec3 rndDir(inout uint s) {
+  // Uniform sphere via two Box-Muller pairs
+  float u1 = max(rnd(s), 1e-7), u2 = rnd(s);
+  float r1 = sqrt(-2.0 * log(u1));
+  float u3 = max(rnd(s), 1e-7), u4 = rnd(s);
+  float r2 = sqrt(-2.0 * log(u3));
+  return normalize(vec3(
+    r1 * cos(6.2831853 * u2),
+    r1 * sin(6.2831853 * u2),
+    r2 * cos(6.2831853 * u4)
+  ));
+}
+
+// ── Scene constants ───────────────────────────────────────────────────────────
+const float INF    = 1e9;
+const float GLOW_R = 1.2;
+const vec3  GLOW_C = vec3(0.0, 0.0, -0.5);
+const vec3  GLOW_A = vec3(0.03, 0.05, 0.12); // dome rubber albedo
+const vec3  FLAT_A = vec3(0.01, 0.01, 0.01); // flat face albedo
+
+// ── Hit record ────────────────────────────────────────────────────────────────
+struct Hit { float t; vec3 n; vec3 alb; vec3 em; };
+
+Hit noHit() {
+  Hit h; h.t = INF; h.n = vec3(0.0); h.alb = vec3(0.0); h.em = vec3(0.0);
+  return h;
+}
+Hit closer(Hit a, Hit b) { if (a.t < b.t) return a; return b; }
+
+// ── Half-sphere intersection ──────────────────────────────────────────────────
+Hit sphereHit(vec3 ro, vec3 rd, vec3 axis, vec3 em) {
+  Hit h = noHit();
+  vec3  oc   = ro - GLOW_C;
+  float b    = dot(oc, rd);
+  float disc = b*b - dot(oc, oc) + GLOW_R*GLOW_R;
+  if (disc < 0.0) return h;
+  float sq = sqrt(disc);
+  float t1 = -b - sq, t2 = -b + sq;
+
+  // Dome: sphere surface on the axis-positive side
+  float tD = INF;
+  if (t1 > 1e-4 && dot(ro + rd*t1 - GLOW_C, axis) >= 0.0) tD = t1;
+  else if (t2 > 1e-4 && dot(ro + rd*t2 - GLOW_C, axis) >= 0.0) tD = t2;
+
+  // Disk: equatorial cap plane
+  float den = dot(rd, axis);
+  float tK  = INF;
+  if (abs(den) > 1e-6) {
+    float tk = -dot(oc, axis) / den;
+    if (tk > 1e-4) {
+      vec3 pd = ro + rd*tk - GLOW_C;
+      if (dot(pd, pd) <= GLOW_R*GLOW_R) tK = tk;
+    }
+  }
+
+  if (tD < tK && tD < INF) {
+    h.t   = tD;
+    h.n   = normalize(ro + rd*tD - GLOW_C);
+    h.alb = GLOW_A;
+    h.em  = em;       // emissive dome
+  } else if (tK < INF) {
+    h.t   = tK;
+    h.n   = -axis;    // flat face — points away from dome
+    h.alb = FLAT_A;
+    // h.em = 0 (dark face)
+  }
+  return h;
+}
+
+// ── Axis-aligned wall intersection ───────────────────────────────────────────
+Hit wallHit(vec3 ro, vec3 rd, int ax, float val, float ndir, vec3 alb) {
+  Hit h = noHit();
+  h.alb = alb;
+  float d = (ax == 0) ? rd.x : ((ax == 1) ? rd.y : rd.z);
+  float o = (ax == 0) ? ro.x : ((ax == 1) ? ro.y : ro.z);
+  if (abs(d) < 1e-6) return h;
+  float t = (val - o) / d;
+  if (t < 1e-4) return h;
+  h.t = t;
+  h.n = (ax == 0) ? vec3(ndir, 0.0, 0.0)
+      : (ax == 1) ? vec3(0.0, ndir, 0.0)
+      :              vec3(0.0, 0.0, ndir);
+  return h;
+}
+
+// ── Full scene ────────────────────────────────────────────────────────────────
+Hit sceneHit(vec3 ro, vec3 rd, vec3 axis, vec3 em, bool skipSphere) {
+  Hit h = noHit();
+  if (!skipSphere) h = closer(h, sphereHit(ro, rd, axis, em));
+  // Walls: (axis-index, plane-value, inward-normal-sign, albedo)
+  h = closer(h, wallHit(ro, rd, 1, -2.0,  1.0, vec3(0.22, 0.22, 0.24))); // floor
+  h = closer(h, wallHit(ro, rd, 1,  2.0, -1.0, vec3(0.10, 0.10, 0.12))); // ceiling
+  h = closer(h, wallHit(ro, rd, 0, -2.1,  1.0, vec3(0.12, 0.12, 0.15))); // left
+  h = closer(h, wallHit(ro, rd, 0,  2.1, -1.0, vec3(0.12, 0.12, 0.15))); // right
+  h = closer(h, wallHit(ro, rd, 2, -3.8,  1.0, vec3(0.11, 0.11, 0.13))); // back
+  return h;
+}
+
+// ── Next-event estimation (direct dome sampling) ──────────────────────────────
+vec3 nee(vec3 p, vec3 faceN, vec3 alb, vec3 axis, vec3 em, inout uint seed) {
+  // Sample a point on the dome hemisphere
+  vec3 rs = rndDir(seed);
+  if (dot(rs, axis) < 0.0) rs = normalize(rs - 2.0 * dot(rs, axis) * axis);
+
+  vec3  sp     = GLOW_C + rs * GLOW_R;
+  vec3  toS    = sp - p;
+  float dist   = length(toS) + 1e-8;
+  vec3  ld     = toS / dist;
+  float cosIn  = dot(faceN, ld);
+  if (cosIn <= 0.0 || dist <= GLOW_R + 1e-3) return vec3(0.0);
+
+  // Shadow test — sphere body is an opaque occluder
+  Hit sh = sceneHit(p + ld * 1e-3, ld, axis, em, false);
+  if (sh.t < dist - 0.08) return vec3(0.0);
+
+  float domeFacing = max(0.0, dot(rs, axis));
+  float A    = 2.0 * 3.14159265 * GLOW_R * GLOW_R; // dome area
+  float geom = A * cosIn * domeFacing / (dist*dist + 1e-4);
+  return (alb / 3.14159265) * em * geom * 2.0;
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
+void main() {
+  // Which cell are we in?  (vUv: 0=bottom-left, 1=top-right)
+  int   cx  = int(vUv.x * 3.0);
+  int   cy  = int(vUv.y * 4.0);
+  int   idx = cy * 3 + cx;
+  vec2  cUv = fract(vUv * vec2(3.0, 4.0)); // [0,1] within cell
+
+  // Per-pixel, per-frame seed
+  uint px   = uint(gl_FragCoord.x);
+  uint py   = uint(gl_FragCoord.y);
+  uint seed = pcg(px + pcg(py + pcg(uint(uFrame))));
+
+  // Sub-pixel jitter (in cell-local pixel units)
+  float jx = (rnd(seed) - 0.5) / (uRes.x / 3.0);
+  float jy = (rnd(seed) - 0.5) / (uRes.y / 4.0);
+
+  // Camera ray from cell-local UV
+  float u  = ((cUv.x + jx) - 0.5) * 2.0;
+  float v  = ((cUv.y + jy) - 0.5) * 2.0;
+  vec3  rd = normalize(uCamFwd + u * 0.60 * uCamRgt + v * 0.60 * uCamUp);
+  vec3  ro = uCamPos;
+
+  // Cell parameters
+  vec3  axis = cellAxis[idx];
+  vec3  em   = uEmitColor * cellBright[idx];
+
+  // Path trace (4 bounces, 1 sample — accumulates over frames)
+  vec3 accum = vec3(0.0);
+  vec3 thru  = vec3(1.0);
+
+  for (int b = 0; b < 4; b++) {
+    Hit h = sceneHit(ro, rd, axis, em, false);
+    if (h.t >= INF * 0.9) break;
+
+    vec3 p     = ro + rd * h.t;
+    vec3 faceN = (dot(h.n, -rd) > 0.0) ? h.n : -h.n;
+    bool isEm  = (dot(h.em, h.em) > 0.0);
+
+    if (b == 0 && isEm) accum += thru * h.em; // camera sees emissive dome
+    if (isEm) break;
+
+    // Direct illumination via NEE
+    accum += thru * nee(p, faceN, h.alb, axis, em, seed);
+
+    // Diffuse bounce
+    vec3 nd = rndDir(seed);
+    if (dot(nd, faceN) < 0.0) nd = -nd;
+    thru *= h.alb * 2.0 * max(0.0, dot(nd, faceN));
+    ro = p + nd * 1e-4;
+    rd = nd;
+
+    // Russian roulette
+    float pmax = max(thru.x, max(thru.y, thru.z));
+    if (rnd(seed) > pmax) break;
+    if (pmax > 1e-3) thru /= pmax;
+  }
+
+  // Incremental mean: blend new sample into accumulation
+  vec3  prev = texture(uAccum, vUv).rgb;
+  float t    = 1.0 / (uFrame + 1.0);
+  fragColor = vec4(mix(prev, accum, t), 1.0);
+}`;
+
+// ─── Display (tonemap + bloom) fragment shader ────────────────────────────────
+const displaySrc = /* glsl */`
+precision highp float;
+
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uAccum;
+uniform vec2 uRes;
+
+vec3 aces(vec3 x) {
+  return clamp((x*(2.51*x + 0.03)) / (x*(2.43*x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+  vec2 tx  = 1.0 / uRes;
+  vec3 hdr = texture(uAccum, vUv).rgb * 6.0;
+
+  // Bloom — three radius levels, 9×9 Gaussian kernel each
+  // Strides 1 / 3 / 7 px → effective sigma ≈ 2 / 6 / 14 px on a 750-wide canvas.
+  // Gaussian weight: exp(-(dx²+dy²) / 8.0), sigma=2 taps.
+  vec3 b1 = vec3(0.0), b2 = vec3(0.0), b3 = vec3(0.0);
+  float wsum = 0.0;
+  for (int dy = -4; dy <= 4; dy++) {
+    for (int dx = -4; dx <= 4; dx++) {
+      float gw = exp(-float(dx * dx + dy * dy) / 8.0);
+      vec2 d = vec2(float(dx), float(dy));
+      b1 += max(texture(uAccum, vUv + d * 1.0 * tx).rgb * 6.0 - 0.15, vec3(0.0)) * gw;
+      b2 += max(texture(uAccum, vUv + d * 3.0 * tx).rgb * 6.0 - 0.15, vec3(0.0)) * gw;
+      b3 += max(texture(uAccum, vUv + d * 7.0 * tx).rgb * 6.0 - 0.15, vec3(0.0)) * gw;
+      wsum += gw;
+    }
+  }
+  hdr += ((b1 * 0.50 + b2 * 0.30 + b3 * 0.20) / wsum) * 2.2;
+
+  vec3 out_ = pow(aces(hdr), vec3(1.0 / 2.2));
+  fragColor = vec4(out_, 1.0);
+}`;
+
+// ─── Trace material ───────────────────────────────────────────────────────────
+function buildTraceUniforms() {
+  return {
+    uAccum:      { value: rtA.texture },
+    uFrame:      { value: 0.0 },
+    uRes:        { value: new THREE.Vector2(W, H) },
+    uCamPos:     { value: camPos },
+    uCamFwd:     { value: camFwd },
+    uCamRgt:     { value: camRgt },
+    uCamUp:      { value: camUp },
+    cellAxis:    { value: cells.axes },
+    cellBright:  { value: cells.brights },
+    uEmitColor:  { value: new THREE.Vector3(0.02, 0.16, 0.90) }, // Klein blue × 2
+  };
+}
+
+const traceMat = new THREE.ShaderMaterial({
+  glslVersion: THREE.GLSL3,
+  vertexShader: vertSrc,
+  fragmentShader: traceSrc,
+  uniforms: buildTraceUniforms(),
+  depthWrite: false,
+});
+
+const displayMat = new THREE.ShaderMaterial({
+  glslVersion: THREE.GLSL3,
+  vertexShader: vertSrc,
+  fragmentShader: displaySrc,
+  uniforms: {
+    uAccum: { value: null },
+    uRes:   { value: new THREE.Vector2(W, H) },
+  },
+  depthWrite: false,
+});
+
+// ─── State ────────────────────────────────────────────────────────────────────
+let frame  = 0;
+let paused = false;
+
+function clearTargets() {
+  renderer.setRenderTarget(rtA); renderer.clear();
+  renderer.setRenderTarget(rtB); renderer.clear();
+  renderer.setRenderTarget(null);
+}
+
+function reset(newSeed) {
+  if (newSeed !== undefined) {
+    cells = genCells(newSeed);
+    traceMat.uniforms.cellAxis.value   = cells.axes;
+    traceMat.uniforms.cellBright.value = cells.brights;
+  }
+  clearTargets();
+  frame = 0;
+  traceMat.uniforms.uFrame.value = 0.0;
+}
+
+// ─── Render loop ──────────────────────────────────────────────────────────────
+function tick() {
+  requestAnimationFrame(tick);
+  if (paused) return;
+
+  // 1. Trace: read rtA (prev accum), write to rtB
+  traceMat.uniforms.uAccum.value = rtA.texture;
+  traceMat.uniforms.uFrame.value = frame;
+  quad.material = traceMat;
+  renderer.setRenderTarget(rtB);
+  renderer.render(scene, ortho);
+
+  // Swap ping-pong targets
+  const tmp = rtA; rtA = rtB; rtB = tmp;
+
+  // 2. Display: tonemap + bloom to screen
+  displayMat.uniforms.uAccum.value = rtA.texture;
+  quad.material = displayMat;
+  renderer.setRenderTarget(null);
+  renderer.render(scene, ortho);
+
+  frame++;
+  document.getElementById('lbl').textContent = frame + ' spp';
+}
+
+// ─── Export (dataURI → Blob → download) ──────────────────────────────────────
+// Utility adapted from github.com/kellymilligan/utils-canvas
+function dataURItoBlob(dataURI) {
+  const byteStr  = atob(dataURI.split(',')[1]);
+  const mimeStr  = dataURI.split(',')[0].split(':')[1].split(';')[0];
+  const buf      = new ArrayBuffer(byteStr.length);
+  const ia       = new Uint8Array(buf);
+  for (let i = 0; i < byteStr.length; i++) ia[i] = byteStr.charCodeAt(i);
+  return new Blob([new DataView(buf)], { type: mimeStr });
+}
+
+function exportPNG() {
+  // Ensure display pass is the last thing written to the canvas
+  displayMat.uniforms.uAccum.value = rtA.texture;
+  quad.material = displayMat;
+  renderer.setRenderTarget(null);
+  renderer.render(scene, ortho);
+
+  const ts   = new Date().toISOString().slice(0, 19).replace(/[:.]/g, '-');
+  const name = `glow-experiment-${ts}-${frame}spp.png`;
+  const blob = dataURItoBlob(canvas.toDataURL('image/png'));
+  const url  = URL.createObjectURL(blob);
+  const a    = Object.assign(document.createElement('a'), { href: url, download: name });
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  console.log(`Exported: ${name} (${frame} spp, seed ${cells.seed})`);
+}
+
+// ─── UI ───────────────────────────────────────────────────────────────────────
+document.getElementById('btn-reseed').addEventListener('click', () => {
+  reset(Math.floor(Math.random() * 0xFFFFFF));
+});
+document.getElementById('btn-export').addEventListener('click', exportPNG);
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'e' || e.key === 'E') { exportPNG(); return; }
+  if (e.key === 'r' || e.key === 'R') { reset(Math.floor(Math.random() * 0xFFFFFF)); return; }
+  if (e.key === ' ') { paused = !paused; e.preventDefault(); }
+});
+
+// ─── Boot ─────────────────────────────────────────────────────────────────────
+reset();
+tick();
+</script>
+</body>
+</html>
